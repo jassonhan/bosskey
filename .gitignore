@@ -1,0 +1,18 @@
+# 运行时产物 / 日志 / 本地配置
+*.log
+bosskey_debug.log
+rawinput_diag.txt
+config.ini
+
+# 编译器输出
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.map
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store

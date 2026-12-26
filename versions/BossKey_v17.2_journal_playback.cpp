@@ -1,0 +1,669 @@
+// BossKey v17.cpp — 分组版 + 鼠标连击辅助 + 精确进程名匹配
+// 编译: g++ -O2 -municode -mwindows -static BossKey.cpp -o BossKey.exe -luser32 -lshell32 -ladvapi32 -lpsapi -lole32 -luuid
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0601
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <Shobjidl.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <random>
+#include <string>
+#include <vector>
+#include <deque>
+#include <algorithm>
+#include <cwctype>
+#include <cstdlib>
+#include <sstream>
+#pragma comment(lib,"user32.lib")
+#pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"advapi32.lib")
+#pragma comment(lib,"psapi.lib")
+
+// ---- 常量 ----------------------------------------------------------------
+#define SINGLE_INSTANCE_MUTEX L"BossKey_SingleInstance_v17"
+#define MAX_GROUPS 8
+#define HOTKEY_BASE_MIN 2001
+#define HOTKEY_BASE_KILL 2101
+#define ID_HOTKEY_ACTOGGLE  2998
+#define ID_HOTKEY_SHOWUI   1999
+
+#define IDC_GROUP_SEL      3001
+#define IDC_GROUP_NAME     3002
+#define IDC_GROUP_ADD      3003
+#define IDC_GROUP_DEL      3004
+#define IDC_HK_MIN_MOD_CTRL 3101
+#define IDC_HK_MIN_MOD_ALT  3102
+#define IDC_HK_MIN_MOD_SHIFT 3103
+#define IDC_HK_MIN_MOD_WIN  3104
+#define IDC_HK_MIN_KEY      3105
+#define IDC_HK_KILL_MOD_CTRL 3201
+#define IDC_HK_KILL_MOD_ALT  3202
+#define IDC_HK_KILL_MOD_SHIFT 3203
+#define IDC_HK_KILL_MOD_WIN  3204
+#define IDC_HK_KILL_KEY      3205
+#define IDC_HK_UI_MOD_CTRL  3301
+#define IDC_HK_UI_MOD_ALT   3302
+#define IDC_HK_UI_MOD_SHIFT 3303
+#define IDC_HK_UI_MOD_WIN   3304
+#define IDC_HK_UI_KEY       3305
+#define IDC_HK_UI_COUNT     3306
+#define IDC_PROC_LIST       3401
+#define IDC_PROC_EDIT       3402
+#define IDC_PROC_ADD        3403
+#define IDC_PROC_DEL        3404
+#define IDC_SELF_RENAME     3405
+#define IDC_TIMEWINDOW      3406
+#define IDC_AUTOSTART       3407
+#define IDC_RUNASADMIN      3408
+#define IDC_HK_AC_MOD_CTRL  3310
+#define IDC_HK_AC_MOD_ALT   3311
+#define IDC_HK_AC_MOD_SHIFT 3312
+#define IDC_HK_AC_MOD_WIN   3313
+#define IDC_HK_AC_KEY       3314
+#define IDC_BTN_SAVE        3501
+#define IDC_BTN_RESET       3502
+#define IDC_BTN_CLOSE       3503
+
+// ---- 数据类型 ------------------------------------------------------------
+struct ActionGroup {
+    std::wstring name;
+    UINT minMod=0, minVk='M', killMod=0, killVk='K';
+    std::vector<std::wstring> processes;
+};
+
+struct Config {
+    std::vector<ActionGroup> groups;
+    UINT uiMod=MOD_CONTROL|MOD_ALT, uiVk='H';
+    int uiThreshold=5;
+    DWORD uiTimeWindow=3000;
+    bool autoStart=true, runAsAdmin=true;
+    std::wstring selfRename=L"BossKey.exe";
+    // 自动点击
+    bool  acEnabled=false;
+    UINT  acHotkeyMod=MOD_CONTROL|MOD_ALT, acHotkeyVk='A';
+    int   acTriggerClicks=5;
+    DWORD acTriggerWindow=1000;
+    int   acCPSMin=20, acCPSMax=30;
+} g_config;
+
+// 自动点击运行时状态
+struct AutoClickState {
+    bool enabled=false, active=false, leftDown=false;
+    int clickCount=0; DWORD lastClickTime=0;
+    HANDLE thread=nullptr; volatile bool stop=false;
+    HHOOK hook=nullptr;
+} g_ac;
+DWORD WINAPI AutoClickThread(LPVOID);
+bool IsRunningAsAdmin();
+
+HINSTANCE g_hInst; HWND g_hWnd=nullptr; wchar_t g_cfgPath[MAX_PATH]={0};
+int g_uiCount=0; DWORD g_uiLast=0;
+
+// ---- 工具函数 ------------------------------------------------------------
+std::wstring ToLower(std::wstring s){ std::transform(s.begin(),s.end(),s.begin(),::towlower); return s; }
+std::wstring Trim(const std::wstring& s){ size_t a=s.find_first_not_of(L" \t\r\n"),b=s.find_last_not_of(L" \t\r\n"); return (a==std::wstring::npos)?L"":s.substr(a,b-a+1); }
+void GetModuleDir(wchar_t*p,size_t sz){ GetModuleFileNameW(nullptr,p,(DWORD)sz); wchar_t*x=wcsrchr(p,L'\\'); if(x)*x=0; }
+std::wstring ModToStr(UINT m){ std::wstring s; if(m&MOD_CONTROL)s+=L"Ctrl+"; if(m&MOD_ALT)s+=L"Alt+"; if(m&MOD_SHIFT)s+=L"Shift+"; if(m&MOD_WIN)s+=L"Win+"; if(!s.empty())s.pop_back(); return s; }
+std::wstring VkToName(UINT vk){ if(vk>='A'&&vk<='Z')return std::wstring(1,(wchar_t)vk); if(vk>=VK_F1&&vk<=VK_F12)return L"F"+std::to_wstring(vk-VK_F1+1); return L"?"; }
+void ParseHotkey(const std::wstring& s,UINT&mod,UINT&vk){ mod=0;vk=0; std::wstring t=ToLower(s); size_t p=0; std::wstring tok; while((p=t.find(L'+'))!=std::wstring::npos){ tok=Trim(t.substr(0,p)); if(tok==L"ctrl")mod|=MOD_CONTROL; else if(tok==L"alt")mod|=MOD_ALT; else if(tok==L"shift")mod|=MOD_SHIFT; else if(tok==L"win")mod|=MOD_WIN; t=t.substr(p+1); } tok=Trim(t); if(tok.size()==1)vk=towupper(tok[0]); else if(tok[0]==L'f'&&tok.size()>1){int n=_wtoi(tok.c_str()+1); if(n>=1&&n<=12)vk=VK_F1+n-1;} }
+
+// ---- 配置读写 ------------------------------------------------------------
+void LoadConfig(){
+    g_config=Config();
+    wchar_t buf[4096];
+    // UI 热键
+    GetPrivateProfileStringW(L"UI",L"Hotkey",L"Ctrl+Alt+H",buf,256,g_cfgPath); ParseHotkey(buf,g_config.uiMod,g_config.uiVk);
+    g_config.uiThreshold=GetPrivateProfileIntW(L"UI",L"Threshold",5,g_cfgPath);
+    g_config.uiTimeWindow=GetPrivateProfileIntW(L"UI",L"TimeWindow",3000,g_cfgPath);
+    g_config.autoStart=GetPrivateProfileIntW(L"UI",L"AutoStart",1,g_cfgPath)!=0;
+    g_config.runAsAdmin=GetPrivateProfileIntW(L"UI",L"RunAsAdmin",1,g_cfgPath)!=0;
+    GetPrivateProfileStringW(L"UI",L"SelfRename",L"BossKey.exe",buf,256,g_cfgPath); g_config.selfRename=buf;
+    // 读取组
+    for(int i=1;i<=MAX_GROUPS;i++){
+        std::wstring sec=L"Group."+std::to_wstring(i);
+        wchar_t nameBuf[128]={0};
+        GetPrivateProfileStringW(sec.c_str(),L"Name",L"",nameBuf,128,g_cfgPath);
+        if(!nameBuf[0]) continue;
+        ActionGroup g;
+        g.name=nameBuf;
+        GetPrivateProfileStringW(sec.c_str(),L"Minimize",L"Ctrl+Alt+M",buf,256,g_cfgPath); ParseHotkey(buf,g.minMod,g.minVk);
+        GetPrivateProfileStringW(sec.c_str(),L"Kill",L"Ctrl+Alt+K",buf,256,g_cfgPath); ParseHotkey(buf,g.killMod,g.killVk);
+        // 进程列表（分号分割）
+        GetPrivateProfileStringW(sec.c_str(),L"Processes",L"",buf,4096,g_cfgPath);
+        if(buf[0]){ std::wstring pl(buf); std::wistringstream ss(pl); std::wstring item; while(std::getline(ss,item,L';')){ item=Trim(item); if(!item.empty()) g.processes.push_back(item); } }
+        g_config.groups.push_back(g);
+    }
+    if(g_config.groups.empty()){
+        ActionGroup d; d.name=L"默认组"; d.minMod=MOD_CONTROL|MOD_ALT; d.minVk='M'; d.killMod=MOD_CONTROL|MOD_ALT; d.killVk='K';
+        g_config.groups.push_back(d);
+    }
+    // 自动点击（热键+参数持久化，但 enabled 状态不落盘——启动时总是 disabled）
+    GetPrivateProfileStringW(L"AutoClick",L"Hotkey",L"Ctrl+Alt+A",buf,256,g_cfgPath); ParseHotkey(buf,g_config.acHotkeyMod,g_config.acHotkeyVk);
+    g_config.acTriggerClicks=GetPrivateProfileIntW(L"AutoClick",L"TriggerClicks",5,g_cfgPath);
+    g_config.acTriggerWindow=GetPrivateProfileIntW(L"AutoClick",L"TriggerWindow",1000,g_cfgPath);
+    g_config.acCPSMin=GetPrivateProfileIntW(L"AutoClick",L"CPSMin",20,g_cfgPath);
+    g_config.acCPSMax=GetPrivateProfileIntW(L"AutoClick",L"CPSMax",30,g_cfgPath);
+    g_config.acEnabled=false;
+}
+void SaveConfig(){
+    // 清除所有旧组段
+    for(int i=1;i<=MAX_GROUPS+2;i++) WritePrivateProfileStringW((L"Group."+std::to_wstring(i)).c_str(),nullptr,nullptr,g_cfgPath);
+    // 写入 UI 设置
+    WritePrivateProfileStringW(L"UI",L"Hotkey",(ModToStr(g_config.uiMod)+L"+"+VkToName(g_config.uiVk)).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"UI",L"Threshold",std::to_wstring(g_config.uiThreshold).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"UI",L"TimeWindow",std::to_wstring(g_config.uiTimeWindow).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"UI",L"AutoStart",g_config.autoStart?L"1":L"0",g_cfgPath);
+    WritePrivateProfileStringW(L"UI",L"RunAsAdmin",g_config.runAsAdmin?L"1":L"0",g_cfgPath);
+    WritePrivateProfileStringW(L"UI",L"SelfRename",g_config.selfRename.c_str(),g_cfgPath);
+    // 写入组
+    for(size_t i=0;i<g_config.groups.size();i++){
+        auto& g=g_config.groups[i];
+        std::wstring sec=L"Group."+std::to_wstring(i+1);
+        WritePrivateProfileStringW(sec.c_str(),L"Name",g.name.c_str(),g_cfgPath);
+        WritePrivateProfileStringW(sec.c_str(),L"Minimize",(ModToStr(g.minMod)+L"+"+VkToName(g.minVk)).c_str(),g_cfgPath);
+        WritePrivateProfileStringW(sec.c_str(),L"Kill",(ModToStr(g.killMod)+L"+"+VkToName(g.killVk)).c_str(),g_cfgPath);
+        std::wstring pl; for(size_t j=0;j<g.processes.size();j++){ if(j)pl+=L";"; pl+=g.processes[j]; }
+        WritePrivateProfileStringW(sec.c_str(),L"Processes",pl.c_str(),g_cfgPath);
+    }
+    // 清理多余空段
+    for(size_t i=g_config.groups.size()+1;i<=(size_t)MAX_GROUPS;i++) WritePrivateProfileStringW((L"Group."+std::to_wstring(i)).c_str(),nullptr,nullptr,g_cfgPath);
+    // 自动点击 (enabled 不持久化)
+    WritePrivateProfileStringW(L"AutoClick",L"Enabled",L"0",g_cfgPath);
+    WritePrivateProfileStringW(L"AutoClick",L"Hotkey",(ModToStr(g_config.acHotkeyMod)+L"+"+VkToName(g_config.acHotkeyVk)).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"AutoClick",L"TriggerClicks",std::to_wstring(g_config.acTriggerClicks).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"AutoClick",L"TriggerWindow",std::to_wstring(g_config.acTriggerWindow).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"AutoClick",L"CPSMin",std::to_wstring(g_config.acCPSMin).c_str(),g_cfgPath);
+    WritePrivateProfileStringW(L"AutoClick",L"CPSMax",std::to_wstring(g_config.acCPSMax).c_str(),g_cfgPath);
+}
+void CreateDefaultConfig(){ SaveConfig(); }
+
+// ---- 安装向导 ------------------------------------------------------------
+bool RunInstaller(wchar_t* outCfg, size_t sz){
+    MessageBoxW(nullptr,L"欢迎使用 BossKey v17！\n\n请选择安装目录。\n程序将创建 BossKey.exe、config.ini 和 README.txt。\n\n选择完成后将自动打开 README。",L"BossKey 安装向导",MB_OK|MB_ICONINFORMATION);
+    wchar_t installDir[MAX_PATH]={0}; bool ok=false;
+    HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE); bool nu=SUCCEEDED(hr);
+    IFileOpenDialog*pDlg=nullptr;
+    if(SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_ALL,IID_IFileOpenDialog,(void**)&pDlg))){
+        DWORD opt=0; pDlg->GetOptions(&opt); pDlg->SetOptions(opt|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_DEFAULTNOMINIMODE);
+        pDlg->SetTitle(L"请选择 BossKey 的安装目录");
+        if(SUCCEEDED(pDlg->Show(nullptr))){ IShellItem*pi=nullptr; if(SUCCEEDED(pDlg->GetResult(&pi))){ PWSTR ps=nullptr; if(SUCCEEDED(pi->GetDisplayName(SIGDN_FILESYSPATH,&ps))){ wcscpy_s(installDir,MAX_PATH,ps); CoTaskMemFree(ps); ok=true; } pi->Release(); } }
+        pDlg->Release();
+    }
+    if(nu) CoUninitialize();
+    if(!ok) return false;
+
+    wchar_t src[MAX_PATH],dst[MAX_PATH]; GetModuleFileNameW(nullptr,src,MAX_PATH);
+    swprintf_s(dst,MAX_PATH,L"%s\\BossKey.exe",installDir);
+    if(_wcsicmp(src,dst)!=0){ if(!CopyFileW(src,dst,FALSE)){ MessageBoxW(nullptr,L"复制失败，请检查权限和磁盘空间。",L"错误",MB_OK|MB_ICONERROR); return false; } }
+    swprintf_s(outCfg,sz,L"%s\\config.ini",installDir);
+    wcscpy_s(g_cfgPath,MAX_PATH,outCfg);
+    CreateDefaultConfig();
+    // README
+    wchar_t rp[MAX_PATH]; swprintf_s(rp,MAX_PATH,L"%s\\README.txt",installDir);
+    HANDLE hR=CreateFileW(rp,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(hR!=INVALID_HANDLE_VALUE){ WORD b=0xFEFF; DWORD w; const wchar_t* txt=L"BossKey v17 - 老板键工具（分组版 + 鼠标连击）\r\n"
+    L"=====================================================\r\n\r\n"
+    L"功能一览:\r\n"
+    L"  1. 进程隐藏/杀死 - 多组独立热键, 每组独立进程列表\r\n"
+    L"  2. 鼠标连击辅助 - 热键开关, 单击5次长按触发, 随机抖动防检测\r\n"
+    L"  3. 管理员提权 - 任务计划+注册表双保险, 开机不弹UAC\r\n"
+    L"  4. 自身进程伪装 - 可重命名exe文件名, 防IT黑名单\r\n"
+    L"  5. 精确进程名匹配 - 填\"chrome.exe\"只匹配chrome, 不误伤其他\r\n\r\n"
+    L"默认快捷键:\r\n"
+    L"  默认组最小化:    Ctrl+Alt+M  (隐藏该组配置的所有进程窗口)\r\n"
+    L"  默认组杀死:      Ctrl+Alt+K  (强制结束该组配置的所有进程)\r\n"
+    L"  配置面板呼出:    Ctrl+Alt+H  连按5次 (3秒内)\r\n"
+    L"  鼠标连击开关:    Ctrl+Alt+A  按一次启用, 再按关闭\r\n\r\n"
+    L"开机自启动与管理员权限:\r\n"
+    L"  打开配置面板→高级设置→勾选\"开机自启动\"+\"管理员运行\"\r\n"
+    L"  保存后程序通过Windows任务计划以最高权限启动, 不弹UAC\r\n"
+    L"  也可手动编辑 config.ini 的[UI]段 AutoStart=1 RunAsAdmin=1\r\n\r\n"
+    L"配置文件: config.ini (与BossKey.exe同目录)\r\n"
+    L"  修改后需在配置面板点\"保存配置\"或手动重新加载\r\n"
+    L"  首次启动若无此文件, 程序会自动创建默认配置\r\n\r\n"
+    L"常见进程名参考 (填准确进程名, 可省略.exe后缀):\r\n"
+    L"  游戏平台: Steam.exe EpicGamesLauncher.exe Battle.net.exe Origin.exe RiotClientServices.exe ubisoftconnect.exe XboxApp.exe\r\n"
+    L"  热门网游: YuanShen.exe BH3.exe StarRail.exe GenshinImpact.exe Wuthering Waves.exe Client-Win64-Shipping.exe\r\n"
+    L"  竞技类: League of Legends.exe VALORANT.exe csgo.exe r5apex.exe FortniteClient-Win64-Shipping.exe Overwatch.exe RainbowSix.exe RocketLeague.exe\r\n"
+    L"  Steam游戏: dota2.exe cs2.exe Palworld.exe eldenring.exe MonsterHunterWorld.exe GTA5.exe RDR2.exe Cyberpunk2077.exe bg3.exe\r\n"
+    L"  魂系/单机: DarkSoulsIII.exe sekiro.exe ArmoredCore6.exe GhostOfTsushima.exe HorizonZeroDawn.exe HogwartsLegacy.exe\r\n"
+    L"  模拟/策略: Cities.exe stellaris.exe ck3.exe CivilizationVI.exe TotalWar.exe factorio.exe satisfactory.exe RimWorld.exe\r\n"
+    L"  生存/沙盒: Minecraft.exe Terraria.exe valheim.exe Raft.exe SonsOfTheForest.exe Subnautica.exe DayZ.exe ARK.exe Rust.exe\r\n"
+    L"  浏览器: chrome.exe msedge.exe firefox.exe brave.exe opera.exe iexplore.exe\r\n"
+    L"  聊天: WeChat.exe DingTalk.exe QQ.exe Feishu.exe Telegram.exe Discord.exe Slack.exe Teams.exe\r\n"
+    L"  办公: EXCEL.EXE WINWORD.EXE POWERPNT.EXE wps.exe Notepad.exe\r\n"
+    L"  开发: Code.exe devenv.exe idea64.exe pycharm64.exe Cursor.exe sublime_text.exe\r\n"
+    L"  影音: Spotify.exe Netflix.exe vlc.exe PotPlayer.exe YY.exe\r\n"
+    L"  其他: explorer.exe taskmgr.exe regedit.exe cmd.exe powershell.exe\r\n\r\n"
+    L"运行: 双击 BossKey.exe (无窗口, 已在后台运行)\r\n"
+    L"退出: 任务管理器 → 找到 BossKey.exe → 结束进程\r\n\r\n"
+    L"注意: 杀高权限进程须启用\"管理员运行\", 否则可能失败\r\n"
+    L"      DirectX全屏游戏用SW_FORCEMINIMIZE强制最小化\r\n"
+    L"      鼠标连击每次重启后需重新Ctrl+Alt+A开启(保护硬盘)\r\n";
+    WriteFile(hR,&b,sizeof(b),&w,nullptr); WriteFile(hR,txt,(DWORD)(wcslen(txt)*sizeof(wchar_t)),&w,nullptr); CloseHandle(hR); }
+    ShellExecuteW(nullptr,L"open",rp,nullptr,nullptr,SW_SHOW);
+    if(_wcsicmp(src,dst)!=0){ MessageBoxW(nullptr,(std::wstring(L"安装完成！\n")+installDir+L"\n\nREADME.txt 已打开，新位置程序即将启动。").c_str(),L"BossKey",MB_OK|MB_ICONINFORMATION); SHELLEXECUTEINFOW si={sizeof(si)}; si.lpFile=dst; si.nShow=SW_HIDE; ShellExecuteExW(&si); return false; }
+    return true;
+}
+
+// ---- 进程操作 ------------------------------------------------------------
+bool MatchProcess(const std::wstring& rule, const std::wstring& exeName){
+    std::wstring r=ToLower(Trim(rule));
+    std::wstring e=ToLower(exeName);
+    // 精确匹配（不区分大小写）；用户未写 .exe 后缀时自动补上
+    if(r.size()<4 || r.substr(r.size()-4)!=L".exe") r+=L".exe";
+    return r==e;
+}
+void ActOnGroup(const ActionGroup& g, bool kill){
+    HANDLE hSnap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(hSnap==INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe={sizeof(pe)};
+    if(Process32FirstW(hSnap,&pe)){
+        do {
+            for(auto& r:g.processes){
+                if(!MatchProcess(r,pe.szExeFile)) continue;
+                if(kill){
+                    HANDLE hP=OpenProcess(PROCESS_TERMINATE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pe.th32ProcessID);
+                    if(hP){ TerminateProcess(hP,0); WaitForSingleObject(hP,2000); CloseHandle(hP); }
+                }
+                break; // 匹配到一个规则就够了
+            }
+        } while(Process32NextW(hSnap,&pe));
+    }
+    CloseHandle(hSnap);
+
+    if(!kill){
+        // 最小化：额外枚举窗口
+        EnumWindows([](HWND hw,LPARAM lp)->BOOL{
+            ActionGroup* pg=(ActionGroup*)lp;
+            if(!IsWindow(hw)||!IsWindowVisible(hw)) return TRUE;
+            DWORD pid=0; GetWindowThreadProcessId(hw,&pid);
+            HANDLE hp=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+            if(!hp) return TRUE;
+            wchar_t ip[MAX_PATH]={0}; DWORD sz=MAX_PATH;
+            if(QueryFullProcessImageNameW(hp,0,ip,&sz)){
+                wchar_t* fn=wcsrchr(ip,L'\\');
+                std::wstring n=fn?fn+1:ip;
+                for(auto& r:pg->processes){
+                    if(MatchProcess(r,n)){
+                        ShowWindow(hw,SW_FORCEMINIMIZE);
+                        SendMessageTimeoutW(hw,WM_SYSCOMMAND,SC_MINIMIZE,0,SMTO_ABORTIFHUNG,300,nullptr);
+                        break;
+                    }
+                }
+            }
+            CloseHandle(hp);
+            return TRUE;
+        },(LPARAM)&g);
+    }
+}
+void ActOnGroupByIndex(int idx, bool kill){
+    if(idx>=0&&idx<(int)g_config.groups.size()) ActOnGroup(g_config.groups[idx],kill);
+}
+
+// ---- 鼠标连击辅助 ----------------------------------------------------------
+// WH_JOURNALPLAYBACK 回放队列（回放事件不带注入标志，可绕过反作弊检测）
+static CRITICAL_SECTION g_jpCS;
+static std::deque<EVENTMSG> g_jpQueue;
+static bool g_jpInited=false;
+
+LRESULT CALLBACK JournalPlaybackProc(int nCode,WPARAM wParam,LPARAM lParam){
+    if(nCode==HC_GETNEXT){
+        EVENTMSG* ev=(EVENTMSG*)lParam;
+        EnterCriticalSection(&g_jpCS);
+        if(!g_jpQueue.empty()){
+            *ev=g_jpQueue.front(); g_jpQueue.pop_front();
+            LeaveCriticalSection(&g_jpCS);
+            return 0; // 立即回放
+        }
+        LeaveCriticalSection(&g_jpCS);
+        return 1; // 无回放事件，走真实输入
+    }
+    return CallNextHookEx(nullptr,nCode,wParam,lParam);
+}
+
+DWORD WINAPI AutoClickThread(LPVOID p){
+    AutoClickState* s=(AutoClickState*)p;
+    std::mt19937 rng((unsigned)GetTickCount());
+    if(!g_jpInited){ InitializeCriticalSection(&g_jpCS); g_jpInited=true; }
+
+    // 安装 journal playback 钩子（回放事件无注入标志）
+    HHOOK jpHook=SetWindowsHookExW(WH_JOURNALPLAYBACK,JournalPlaybackProc,g_hInst,0);
+
+    while(s->leftDown && !s->stop){
+        int baseDelay=1000/(g_config.acCPSMin+(rng()%(g_config.acCPSMax-g_config.acCPSMin+1)));
+        int jitter=(int)(baseDelay*0.18*((int)(rng()%200)-100)/100.0);
+        int delay=baseDelay+jitter; if(delay<8)delay=8;
+
+        POINT pt; GetCursorPos(&pt);
+        DWORD now=GetTickCount();
+
+        EnterCriticalSection(&g_jpCS);
+        EVENTMSG down; ZeroMemory(&down,sizeof(down));
+        down.message=WM_LBUTTONDOWN; down.paramL=pt.x; down.paramH=pt.y;
+        down.time=now; down.hwnd=WindowFromPoint(pt);
+        g_jpQueue.push_back(down);
+        EVENTMSG up=down; up.message=WM_LBUTTONUP; up.time=now+1;
+        g_jpQueue.push_back(up);
+        LeaveCriticalSection(&g_jpCS);
+
+        // journal playback 不可用时兜底用 SendInput
+        if(!jpHook){
+            INPUT in[2]={{INPUT_MOUSE,{0,0,0,MOUSEEVENTF_LEFTDOWN,0,0}},{INPUT_MOUSE,{0,0,0,MOUSEEVENTF_LEFTUP,0,0}}};
+            SendInput(2,in,sizeof(INPUT));
+        }
+
+        Sleep(delay);
+    }
+
+    if(jpHook) UnhookWindowsHookEx(jpHook);
+    s->active=false;
+    return 0;
+}
+
+LRESULT CALLBACK MouseLLHook(int nCode,WPARAM wp,LPARAM lp){
+    if(nCode<0||!g_ac.enabled) return CallNextHookEx(nullptr,nCode,wp,lp);
+    auto* m=(MSLLHOOKSTRUCT*)lp;
+    if(m->flags&0x01) return CallNextHookEx(nullptr,nCode,wp,lp); // 过滤注入事件
+
+    DWORD now=GetTickCount();
+    if(wp==WM_LBUTTONDOWN){
+        if(!g_ac.active){
+            if(!g_ac.lastClickTime||(now-g_ac.lastClickTime)>g_config.acTriggerWindow) g_ac.clickCount=1;
+            else g_ac.clickCount++;
+            g_ac.lastClickTime=now; g_ac.leftDown=true;
+            if(g_ac.clickCount>=g_config.acTriggerClicks){
+                g_ac.active=true; g_ac.stop=false;
+                g_ac.thread=CreateThread(nullptr,0,AutoClickThread,&g_ac,0,nullptr);
+            }
+        }
+    } else if(wp==WM_LBUTTONUP){
+        if(!g_ac.leftDown) return CallNextHookEx(nullptr,nCode,wp,lp);
+        g_ac.leftDown=false;
+        if(now-g_ac.lastClickTime>g_config.acTriggerWindow) g_ac.clickCount=0;
+    }
+    return CallNextHookEx(nullptr,nCode,wp,lp);
+}
+
+void ToggleAutoClick(){
+    g_config.acEnabled=!g_config.acEnabled; g_ac.enabled=g_config.acEnabled;
+    if(g_ac.enabled){
+        if(!g_ac.hook) g_ac.hook=SetWindowsHookExW(WH_MOUSE_LL,MouseLLHook,nullptr,0);
+        std::wstring msg=L"AutoClick enabled\n\nClick 5 times then hold the last click to start\nRelease to stop, or press Ctrl+Alt+A to disable";
+        if(g_config.runAsAdmin&&!IsRunningAsAdmin()){
+            msg+=L"\n\n注意: 当前非管理员权限。若游戏以管理员运行, 连点会被UIPI拦截无效。\n请以管理员身份重新运行 BossKey。";
+        }
+        MessageBoxW(nullptr,msg.c_str(),L"BossKey",MB_OK|MB_ICONINFORMATION);
+    } else {
+        if(g_ac.hook){ UnhookWindowsHookEx(g_ac.hook); g_ac.hook=nullptr; }
+        g_ac.stop=true; g_ac.leftDown=false;
+        if(g_ac.thread){ WaitForSingleObject(g_ac.thread,500); CloseHandle(g_ac.thread); g_ac.thread=nullptr; }
+        MessageBoxW(nullptr,L"AutoClick disabled.",L"BossKey",MB_OK|MB_ICONINFORMATION);
+    }
+    SaveConfig();
+}
+
+// ---- 自启动 --------------------------------------------------------------
+void RunSchtasks(const wchar_t* args,bool elev=true){
+    wchar_t sd[MAX_PATH]; GetSystemDirectoryW(sd,MAX_PATH); std::wstring cmd=std::wstring(sd)+L"\\schtasks.exe "+args;
+    STARTUPINFOW si={sizeof(si),0,0,0,0,0,0,0,0,0,0,STARTF_USESHOWWINDOW,0,0,nullptr,0,0,0}; si.wShowWindow=SW_HIDE; PROCESS_INFORMATION pi={0};
+    std::vector<wchar_t> cb(cmd.begin(),cmd.end()); cb.push_back(0);
+    if(!CreateProcessW(nullptr,cb.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)) return;
+    WaitForSingleObject(pi.hProcess,5000); DWORD ec=0; GetExitCodeProcess(pi.hProcess,&ec); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if(elev&&ec!=0){ SHELLEXECUTEINFOW se={sizeof(se),0,nullptr,L"runas",sd,cmd.c_str()+wcslen(sd)+1,nullptr,SW_HIDE}; se.fMask=SEE_MASK_NOCLOSEPROCESS; if(ShellExecuteExW(&se)&&se.hProcess){ WaitForSingleObject(se.hProcess,5000); CloseHandle(se.hProcess); } }
+}
+// 首次运行时清理旧版本的开机自启动残留
+void CleanupOldAutoStart(){
+    RunSchtasks(L"/Delete /TN \"BossKey\" /F",false);
+    HKEY hk; if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,KEY_SET_VALUE,&hk)==ERROR_SUCCESS){ RegDeleteValueW(hk,L"BossKey"); RegCloseKey(hk); }
+}
+void SetAutoStart(bool on){
+    RunSchtasks(L"/Delete /TN \"BossKey\" /F",false);
+    HKEY hk; if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,KEY_SET_VALUE,&hk)==ERROR_SUCCESS){ RegDeleteValueW(hk,L"BossKey"); RegCloseKey(hk); }
+    if(!on) return;
+    wchar_t ep[MAX_PATH]; GetModuleFileNameW(nullptr,ep,MAX_PATH);
+    if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,KEY_SET_VALUE,&hk)==ERROR_SUCCESS){ RegSetValueExW(hk,L"BossKey",0,REG_SZ,(const BYTE*)ep,(DWORD)((wcslen(ep)+1)*sizeof(wchar_t))); RegCloseKey(hk); }
+    if(g_config.runAsAdmin){ std::wstring a=L"/Create /TN \"BossKey\" /TR \"\\\""+std::wstring(ep)+L"\\\"\" /SC ONLOGON /RL HIGHEST /F"; RunSchtasks(a.c_str(),true); }
+}
+bool IsAutoStartEnabled(){
+    wchar_t sd[MAX_PATH]; GetSystemDirectoryW(sd,MAX_PATH); std::wstring cmd=std::wstring(sd)+L"\\schtasks.exe /Query /TN \"BossKey\" /FO CSV /NH";
+    STARTUPINFOW si={sizeof(si),0,0,0,0,0,0,0,0,0,0,STARTF_USESHOWWINDOW,0,0,nullptr,0,0,0}; si.wShowWindow=SW_HIDE; PROCESS_INFORMATION pi={0};
+    std::vector<wchar_t> cb(cmd.begin(),cmd.end()); cb.push_back(0);
+    if(CreateProcessW(nullptr,cb.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)){ WaitForSingleObject(pi.hProcess,3000); DWORD ec=0; GetExitCodeProcess(pi.hProcess,&ec); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); if(ec==0) return true; }
+    HKEY hk; if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,KEY_READ,&hk)==ERROR_SUCCESS){ wchar_t v[MAX_PATH]={0}; DWORD sz=sizeof(v),ty=0; LONG r=RegQueryValueExW(hk,L"BossKey",nullptr,&ty,(BYTE*)v,&sz); RegCloseKey(hk); return r==ERROR_SUCCESS; }
+    return false;
+}
+bool IsRunningAsAdmin(){ BOOL a=FALSE; PSID sg=nullptr; SID_IDENTIFIER_AUTHORITY nt=SECURITY_NT_AUTHORITY; if(AllocateAndInitializeSid(&nt,2,SECURITY_BUILTIN_DOMAIN_RID,DOMAIN_ALIAS_RID_ADMINS,0,0,0,0,0,0,&sg)){ CheckTokenMembership(nullptr,sg,&a); FreeSid(sg); } return a!=FALSE; }
+
+// ---- 热键管理 ------------------------------------------------------------
+void RegisterAllHotkeys(){
+    for(size_t i=0;i<g_config.groups.size();i++){ RegisterHotKey(nullptr,HOTKEY_BASE_MIN+(int)i,g_config.groups[i].minMod,g_config.groups[i].minVk); RegisterHotKey(nullptr,HOTKEY_BASE_KILL+(int)i,g_config.groups[i].killMod,g_config.groups[i].killVk); }
+    RegisterHotKey(nullptr,ID_HOTKEY_SHOWUI,g_config.uiMod,g_config.uiVk);
+    RegisterHotKey(nullptr,ID_HOTKEY_ACTOGGLE,g_config.acHotkeyMod,g_config.acHotkeyVk);
+}
+void UnregisterAllHotkeys(){
+    for(int i=0;i<MAX_GROUPS;i++){ UnregisterHotKey(nullptr,HOTKEY_BASE_MIN+i); UnregisterHotKey(nullptr,HOTKEY_BASE_KILL+i); }
+    UnregisterHotKey(nullptr,ID_HOTKEY_SHOWUI);
+    UnregisterHotKey(nullptr,ID_HOTKEY_ACTOGGLE);
+}
+
+// ---- 配置界面 ------------------------------------------------------------
+void FillKeyCombo(HWND hc,UINT vk){ for(wchar_t c='A';c<='Z';c++) ComboBox_AddString(hc,std::wstring(1,c).c_str()); for(int i=1;i<=12;i++) ComboBox_AddString(hc,(L"F"+std::to_wstring(i)).c_str()); int sel=(vk>='A'&&vk<='Z')?(vk-'A'):(vk>=VK_F1&&vk<=VK_F12)?(26+vk-VK_F1):0; ComboBox_SetCurSel(hc,sel); }
+UINT ReadKeyCombo(HWND hc){ int s=ComboBox_GetCurSel(hc); return (s<0)?'A':(s<26)?(UINT)('A'+s):(UINT)(VK_F1+s-26); }
+void SetModCbs(HWND hw,UINT m,int b){ CheckDlgButton(hw,b,(m&MOD_CONTROL)?BST_CHECKED:BST_UNCHECKED); CheckDlgButton(hw,b+1,(m&MOD_ALT)?BST_CHECKED:BST_UNCHECKED); CheckDlgButton(hw,b+2,(m&MOD_SHIFT)?BST_CHECKED:BST_UNCHECKED); CheckDlgButton(hw,b+3,(m&MOD_WIN)?BST_CHECKED:BST_UNCHECKED); }
+UINT ReadModCbs(HWND hw,int b){ UINT m=0; if(IsDlgButtonChecked(hw,b))m|=MOD_CONTROL; if(IsDlgButtonChecked(hw,b+1))m|=MOD_ALT; if(IsDlgButtonChecked(hw,b+2))m|=MOD_SHIFT; if(IsDlgButtonChecked(hw,b+3))m|=MOD_WIN; return m; }
+
+void RefreshGroupUI(HWND hw){
+    HWND sel=GetDlgItem(hw,IDC_GROUP_SEL); int idx=ComboBox_GetCurSel(sel);
+    if(idx<0||idx>=(int)g_config.groups.size()) return;
+    auto& g=g_config.groups[idx];
+    SetDlgItemTextW(hw,IDC_GROUP_NAME,g.name.c_str());
+    SetModCbs(hw,g.minMod,IDC_HK_MIN_MOD_CTRL); FillKeyCombo(GetDlgItem(hw,IDC_HK_MIN_KEY),g.minVk);
+    SetModCbs(hw,g.killMod,IDC_HK_KILL_MOD_CTRL); FillKeyCombo(GetDlgItem(hw,IDC_HK_KILL_KEY),g.killVk);
+    HWND pl=GetDlgItem(hw,IDC_PROC_LIST); ListBox_ResetContent(pl); for(auto&p:g.processes) ListBox_AddString(pl,p.c_str());
+}
+void SaveGroupFromUI(HWND hw){
+    HWND sel=GetDlgItem(hw,IDC_GROUP_SEL); int idx=ComboBox_GetCurSel(sel);
+    if(idx<0||idx>=(int)g_config.groups.size()) return;
+    auto& g=g_config.groups[idx];
+    wchar_t buf[128]; GetDlgItemTextW(hw,IDC_GROUP_NAME,buf,128); g.name=buf;
+    g.minMod=ReadModCbs(hw,IDC_HK_MIN_MOD_CTRL); g.minVk=ReadKeyCombo(GetDlgItem(hw,IDC_HK_MIN_KEY));
+    g.killMod=ReadModCbs(hw,IDC_HK_KILL_MOD_CTRL); g.killVk=ReadKeyCombo(GetDlgItem(hw,IDC_HK_KILL_KEY));
+    g.processes.clear(); HWND pl=GetDlgItem(hw,IDC_PROC_LIST); int cnt=ListBox_GetCount(pl); for(int i=0;i<cnt;i++){ wchar_t b[256]; ListBox_GetText(pl,i,b); if(b[0])g.processes.push_back(b); }
+}
+void ReloadGroupCombo(HWND hw){
+    HWND sel=GetDlgItem(hw,IDC_GROUP_SEL); int cur=ComboBox_GetCurSel(sel); ComboBox_ResetContent(sel);
+    for(auto& g:g_config.groups) ComboBox_AddString(sel,g.name.c_str());
+    if(cur<0||cur>=(int)g_config.groups.size()) cur=0;
+    if(!g_config.groups.empty()){ ComboBox_SetCurSel(sel,cur); RefreshGroupUI(hw); }
+}
+BOOL CALLBACK DestroyChildProc(HWND c,LPARAM){ DestroyWindow(c); return TRUE; }
+
+LRESULT CALLBACK ConfigWndProc(HWND hw,UINT msg,WPARAM wp,LPARAM lp){
+    switch(msg){
+    case WM_CREATE:{
+        HFONT hf=(HFONT)GetStockObject(DEFAULT_GUI_FONT); HWND bt,grp;
+        
+        // ===== 热键设置 GroupBox =====
+        grp=CreateWindowExW(0,L"BUTTON",L"热键设置（修改后点保存生效）",WS_CHILD|WS_VISIBLE|BS_GROUPBOX,10,5,595,175,hw,nullptr,g_hInst,nullptr);
+        SendMessage(grp,WM_SETFONT,(WPARAM)hf,TRUE);
+        
+        // 动作组行
+        CreateWindowExW(0,L"STATIC",L"当前组:",WS_CHILD|WS_VISIBLE,22,24,55,22,hw,nullptr,g_hInst,nullptr);
+        HWND gs=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,78,22,140,200,hw,(HMENU)IDC_GROUP_SEL,g_hInst,nullptr);
+        bt=CreateWindowExW(0,L"BUTTON",L"+组",WS_CHILD|WS_VISIBLE,225,20,50,24,hw,(HMENU)IDC_GROUP_ADD,g_hInst,nullptr);
+        bt=CreateWindowExW(0,L"BUTTON",L"删除组",WS_CHILD|WS_VISIBLE,280,20,60,24,hw,(HMENU)IDC_GROUP_DEL,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"名称:",WS_CHILD|WS_VISIBLE,348,24,40,22,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE,390,22,120,22,hw,(HMENU)IDC_GROUP_NAME,g_hInst,nullptr);
+        
+        // 四行热键：最小化/杀死/显示UI/连击
+        const wchar_t* hkRowLabels[4]={L"最小化:",L"杀死:",L"显示界面:",L"连击开关:"};
+        int hkModBases[4]={IDC_HK_MIN_MOD_CTRL,IDC_HK_KILL_MOD_CTRL,IDC_HK_UI_MOD_CTRL,IDC_HK_AC_MOD_CTRL};
+        int hkKeyIds[4]={IDC_HK_MIN_KEY,IDC_HK_KILL_KEY,IDC_HK_UI_KEY,IDC_HK_AC_KEY};
+        const wchar_t* modNames[]={L"Ctrl",L"Alt",L"Shift",L"Win"};
+        
+        for(int i=0;i<4;i++){
+            int y=52+i*28;
+            CreateWindowExW(0,L"STATIC",hkRowLabels[i],WS_CHILD|WS_VISIBLE|SS_RIGHT,22,y+2,68,20,hw,nullptr,g_hInst,nullptr);
+            for(int j=0;j<4;j++){
+                int x=98+j*58;
+                bt=CreateWindowExW(0,L"BUTTON",modNames[j],WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,x,y,52,20,hw,(HMENU)(hkModBases[i]+j),g_hInst,nullptr);
+            }
+            CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST,335,y,50,200,hw,(HMENU)hkKeyIds[i],g_hInst,nullptr);
+        }
+        // 显示界面行尾部: 连按次数
+        CreateWindowExW(0,L"STATIC",L"连按",WS_CHILD|WS_VISIBLE,392,112,30,20,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"5",WS_CHILD|WS_VISIBLE|ES_NUMBER,425,110,38,22,hw,(HMENU)IDC_HK_UI_COUNT,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"次呼出",WS_CHILD|WS_VISIBLE,466,112,45,20,hw,nullptr,g_hInst,nullptr);
+        
+        // ===== 进程列表 GroupBox =====
+        grp=CreateWindowExW(0,L"BUTTON",L"进程列表 (精确进程名, 可省略.exe)",WS_CHILD|WS_VISIBLE|BS_GROUPBOX,10,185,595,175,hw,nullptr,g_hInst,nullptr);
+        SendMessage(grp,WM_SETFONT,(WPARAM)hf,TRUE);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE,22,208,440,22,hw,(HMENU)IDC_PROC_EDIT,g_hInst,nullptr);
+        bt=CreateWindowExW(0,L"BUTTON",L"+添加",WS_CHILD|WS_VISIBLE,470,207,65,24,hw,(HMENU)IDC_PROC_ADD,g_hInst,nullptr);
+        HWND pl=CreateWindowExW(WS_EX_CLIENTEDGE,L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|LBS_NOTIFY,22,236,440,110,hw,(HMENU)IDC_PROC_LIST,g_hInst,nullptr);
+        bt=CreateWindowExW(0,L"BUTTON",L"删除选中",WS_CHILD|WS_VISIBLE,470,260,65,28,hw,(HMENU)IDC_PROC_DEL,g_hInst,nullptr);
+        
+        // ===== 鼠标连击 GroupBox =====
+        grp=CreateWindowExW(0,L"BUTTON",L"鼠标连击参数",WS_CHILD|WS_VISIBLE|BS_GROUPBOX,10,365,595,65,hw,nullptr,g_hInst,nullptr);
+        SendMessage(grp,WM_SETFONT,(WPARAM)hf,TRUE);
+        CreateWindowExW(0,L"STATIC",L"触发:",WS_CHILD|WS_VISIBLE,22,392,35,20,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"5",WS_CHILD|WS_VISIBLE|ES_NUMBER,60,390,40,22,hw,(HMENU)3409,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"次后长按  CPS:",WS_CHILD|WS_VISIBLE,105,392,80,20,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"20",WS_CHILD|WS_VISIBLE|ES_NUMBER,190,390,35,22,hw,(HMENU)3410,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"-",WS_CHILD|WS_VISIBLE,228,392,10,20,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"30",WS_CHILD|WS_VISIBLE|ES_NUMBER,240,390,35,22,hw,(HMENU)3411,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"窗口:",WS_CHILD|WS_VISIBLE,280,392,40,20,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"1000",WS_CHILD|WS_VISIBLE|ES_NUMBER,325,390,50,22,hw,(HMENU)3412,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"ms",WS_CHILD|WS_VISIBLE,378,392,25,20,hw,nullptr,g_hInst,nullptr);
+        
+        // ===== 高级设置 GroupBox =====
+        grp=CreateWindowExW(0,L"BUTTON",L"高级设置",WS_CHILD|WS_VISIBLE|BS_GROUPBOX,10,435,595,65,hw,nullptr,g_hInst,nullptr);
+        SendMessage(grp,WM_SETFONT,(WPARAM)hf,TRUE);
+        CreateWindowExW(0,L"STATIC",L"时间窗口(秒):",WS_CHILD|WS_VISIBLE,22,462,80,22,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"3",WS_CHILD|WS_VISIBLE|ES_NUMBER,105,460,40,22,hw,(HMENU)IDC_TIMEWINDOW,g_hInst,nullptr);
+        CreateWindowExW(0,L"BUTTON",L"开机自启动",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,155,462,100,22,hw,(HMENU)IDC_AUTOSTART,g_hInst,nullptr);
+        CreateWindowExW(0,L"BUTTON",L"管理员运行",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,258,462,100,22,hw,(HMENU)IDC_RUNASADMIN,g_hInst,nullptr);
+        CreateWindowExW(0,L"STATIC",L"进程名:",WS_CHILD|WS_VISIBLE,362,464,50,22,hw,nullptr,g_hInst,nullptr);
+        CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"BossKey.exe",WS_CHILD|WS_VISIBLE,412,460,110,22,hw,(HMENU)IDC_SELF_RENAME,g_hInst,nullptr);
+        
+        // ===== 按钮 =====
+        bt=CreateWindowExW(0,L"BUTTON",L"保存配置",WS_CHILD|WS_VISIBLE,100,512,90,30,hw,(HMENU)IDC_BTN_SAVE,g_hInst,nullptr);
+        bt=CreateWindowExW(0,L"BUTTON",L"重置",WS_CHILD|WS_VISIBLE,200,512,60,30,hw,(HMENU)IDC_BTN_RESET,g_hInst,nullptr);
+        bt=CreateWindowExW(0,L"BUTTON",L"关闭",WS_CHILD|WS_VISIBLE,270,512,60,30,hw,(HMENU)IDC_BTN_CLOSE,g_hInst,nullptr);
+        
+        // 设置字体
+        for(HWND c=GetWindow(hw,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)) SendMessage(c,WM_SETFONT,(WPARAM)hf,TRUE);
+        // 填充数据
+        ReloadGroupCombo(hw);
+        SetModCbs(hw,g_config.uiMod,IDC_HK_UI_MOD_CTRL); FillKeyCombo(GetDlgItem(hw,IDC_HK_UI_KEY),g_config.uiVk);
+        SetModCbs(hw,g_config.acHotkeyMod,IDC_HK_AC_MOD_CTRL); FillKeyCombo(GetDlgItem(hw,IDC_HK_AC_KEY),g_config.acHotkeyVk);
+        SetDlgItemTextW(hw,IDC_HK_UI_COUNT,std::to_wstring(g_config.uiThreshold).c_str());
+        SetDlgItemTextW(hw,IDC_TIMEWINDOW,std::to_wstring(g_config.uiTimeWindow/1000).c_str());
+        CheckDlgButton(hw,IDC_AUTOSTART,g_config.autoStart?BST_CHECKED:BST_UNCHECKED);
+        CheckDlgButton(hw,IDC_RUNASADMIN,g_config.runAsAdmin?BST_CHECKED:BST_UNCHECKED);
+        SetDlgItemTextW(hw,IDC_SELF_RENAME,g_config.selfRename.c_str());
+        SetDlgItemTextW(hw,3409,std::to_wstring(g_config.acTriggerClicks).c_str());
+        SetDlgItemTextW(hw,3410,std::to_wstring(g_config.acCPSMin).c_str());
+        SetDlgItemTextW(hw,3411,std::to_wstring(g_config.acCPSMax).c_str());
+        SetDlgItemTextW(hw,3412,std::to_wstring(g_config.acTriggerWindow).c_str());
+        return 0;
+    }
+    case WM_COMMAND:{
+        WORD id=LOWORD(wp);
+        if(id==IDC_GROUP_SEL && HIWORD(wp)==CBN_SELCHANGE){ RefreshGroupUI(hw); }
+        else if(id==IDC_GROUP_ADD){
+            if(g_config.groups.size()>=MAX_GROUPS){ MessageBoxW(hw,L"已达到最大组数。",L"提示",MB_OK); break; }
+            SaveGroupFromUI(hw);
+            ActionGroup ng; ng.name=L"新组"; ng.minMod=MOD_CONTROL|MOD_ALT; ng.minVk='M'; ng.killMod=MOD_CONTROL|MOD_ALT; ng.killVk='K';
+            g_config.groups.push_back(ng); ReloadGroupCombo(hw); ComboBox_SetCurSel(GetDlgItem(hw,IDC_GROUP_SEL),(int)g_config.groups.size()-1); RefreshGroupUI(hw);
+        }
+        else if(id==IDC_GROUP_DEL){
+            if(g_config.groups.size()<=1){ MessageBoxW(hw,L"至少保留一个组。",L"提示",MB_OK); break; }
+            int idx=ComboBox_GetCurSel(GetDlgItem(hw,IDC_GROUP_SEL)); if(idx>=0) g_config.groups.erase(g_config.groups.begin()+idx);
+            ReloadGroupCombo(hw);
+        }
+        else if(id==IDC_PROC_ADD){ wchar_t b[256]; GetDlgItemTextW(hw,IDC_PROC_EDIT,b,256); if(b[0]){ ListBox_AddString(GetDlgItem(hw,IDC_PROC_LIST),b); SetDlgItemTextW(hw,IDC_PROC_EDIT,L""); } }
+        else if(id==IDC_PROC_DEL){ HWND pl=GetDlgItem(hw,IDC_PROC_LIST); int s=ListBox_GetCurSel(pl); if(s>=0) ListBox_DeleteString(pl,s); }
+        else if(id==IDC_BTN_SAVE){
+            SaveGroupFromUI(hw);
+            g_config.uiMod=ReadModCbs(hw,IDC_HK_UI_MOD_CTRL); g_config.uiVk=ReadKeyCombo(GetDlgItem(hw,IDC_HK_UI_KEY));
+            g_config.acHotkeyMod=ReadModCbs(hw,IDC_HK_AC_MOD_CTRL); g_config.acHotkeyVk=ReadKeyCombo(GetDlgItem(hw,IDC_HK_AC_KEY));
+            wchar_t b[32]; GetDlgItemTextW(hw,IDC_HK_UI_COUNT,b,32); g_config.uiThreshold=_wtoi(b); if(g_config.uiThreshold<1)g_config.uiThreshold=1;
+            GetDlgItemTextW(hw,IDC_TIMEWINDOW,b,32); g_config.uiTimeWindow=(DWORD)_wtoi(b)*1000; if(g_config.uiTimeWindow<500)g_config.uiTimeWindow=500;
+            g_config.autoStart=IsDlgButtonChecked(hw,IDC_AUTOSTART)==BST_CHECKED;
+            g_config.runAsAdmin=IsDlgButtonChecked(hw,IDC_RUNASADMIN)==BST_CHECKED;
+            GetDlgItemTextW(hw,IDC_SELF_RENAME,b,256); if(b[0])g_config.selfRename=b;
+            GetDlgItemTextW(hw,3409,b,32); g_config.acTriggerClicks=_wtoi(b); if(g_config.acTriggerClicks<2)g_config.acTriggerClicks=2;
+            GetDlgItemTextW(hw,3410,b,32); g_config.acCPSMin=_wtoi(b); if(g_config.acCPSMin<5)g_config.acCPSMin=5;
+            GetDlgItemTextW(hw,3411,b,32); g_config.acCPSMax=_wtoi(b); if(g_config.acCPSMax<g_config.acCPSMin)g_config.acCPSMax=g_config.acCPSMin;
+            GetDlgItemTextW(hw,3412,b,32); g_config.acTriggerWindow=_wtoi(b); if(g_config.acTriggerWindow<200)g_config.acTriggerWindow=200;
+            SaveConfig(); SetAutoStart(g_config.autoStart);
+            UnregisterAllHotkeys(); RegisterAllHotkeys();
+            MessageBoxW(hw,L"配置已保存并生效！",L"提示",MB_OK|MB_ICONINFORMATION);
+        }
+        else if(id==IDC_BTN_RESET){ LoadConfig(); EnumChildWindows(hw,DestroyChildProc,0); SendMessageW(hw,WM_CREATE,0,0); }
+        else if(id==IDC_BTN_CLOSE) DestroyWindow(hw);
+        break;
+    }
+    case WM_CLOSE: DestroyWindow(hw); return 0;
+    case WM_DESTROY: g_hWnd=nullptr; return 0;
+    }
+    return DefWindowProcW(hw,msg,wp,lp);
+}
+
+void ShowConfigUI(){
+    if(g_hWnd&&IsWindow(g_hWnd)){ ShowWindow(g_hWnd,SW_RESTORE); SetForegroundWindow(g_hWnd); return; }
+    static bool reg=false; if(!reg){ WNDCLASSW wc={0}; wc.lpfnWndProc=ConfigWndProc; wc.hInstance=g_hInst; wc.lpszClassName=L"BKConfig"; wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1); wc.hCursor=LoadCursor(nullptr,IDC_ARROW); wc.hIcon=LoadIcon(nullptr,IDI_APPLICATION); RegisterClassW(&wc); reg=true; }
+    int ww=620,wh=580; int sx=(GetSystemMetrics(SM_CXSCREEN)-ww)/2,sy=(GetSystemMetrics(SM_CYSCREEN)-wh)/2; if(sx<0)sx=0; if(sy<0)sy=0;
+    g_hWnd=CreateWindowExW(WS_EX_CONTROLPARENT,L"BKConfig",L"BossKey v17 - 配置面板",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,sx,sy,ww,wh,nullptr,nullptr,g_hInst,nullptr);
+    if(g_hWnd){ ShowWindow(g_hWnd,SW_SHOW); UpdateWindow(g_hWnd); SetForegroundWindow(g_hWnd); }
+}
+
+// ---- 主入口 ---------------------------------------------------------------
+int WINAPI wWinMain(HINSTANCE hI,HINSTANCE,LPWSTR cmd,int){
+    g_hInst=hI; bool renamed=(cmd&&wcsstr(cmd,L"--renamed"));
+    HANDLE hM=CreateMutexW(nullptr,TRUE,SINGLE_INSTANCE_MUTEX); if(GetLastError()==ERROR_ALREADY_EXISTS) return 0;
+
+    wchar_t md[MAX_PATH]; GetModuleDir(md,MAX_PATH); swprintf_s(g_cfgPath,MAX_PATH,L"%s\\config.ini",md);
+    DWORD attr=GetFileAttributesW(g_cfgPath);
+    if(attr==INVALID_FILE_ATTRIBUTES){ CleanupOldAutoStart(); if(!RunInstaller(g_cfgPath,MAX_PATH)){ ReleaseMutex(hM); CloseHandle(hM); return 0; } }
+    LoadConfig();
+
+    if(!renamed){
+        wchar_t sp[MAX_PATH],*sn; GetModuleFileNameW(nullptr,sp,MAX_PATH); sn=wcsrchr(sp,L'\\'); sn=sn?sn+1:sp;
+        if(_wcsicmp(sn,g_config.selfRename.c_str())!=0){ wchar_t np[MAX_PATH]; swprintf_s(np,MAX_PATH,L"%s\\%s",md,g_config.selfRename.c_str()); CopyFileW(sp,np,FALSE); SHELLEXECUTEINFOW si={sizeof(si)}; si.lpFile=np; si.lpParameters=L"--renamed"; si.nShow=SW_HIDE; ShellExecuteExW(&si); ReleaseMutex(hM); CloseHandle(hM); return 0; }
+    }
+    if(g_config.runAsAdmin&&!IsRunningAsAdmin()){ wchar_t sp[MAX_PATH]; GetModuleFileNameW(nullptr,sp,MAX_PATH); SHELLEXECUTEINFOW si={sizeof(si),0,nullptr,L"runas",sp,nullptr,nullptr,SW_HIDE}; ShellExecuteExW(&si); ReleaseMutex(hM); CloseHandle(hM); return 0; }
+    if(g_config.autoStart) SetAutoStart(true);
+    RegisterAllHotkeys();
+    if(g_config.acEnabled){ g_ac.enabled=true; g_ac.hook=SetWindowsHookExW(WH_MOUSE_LL,MouseLLHook,nullptr,0); }
+
+    MSG m;
+    while(GetMessage(&m,nullptr,0,0)>0){
+        if(m.message==WM_HOTKEY){
+            UINT id=(UINT)m.wParam;
+            if(id==ID_HOTKEY_SHOWUI){
+                DWORD now=GetTickCount();
+                if(g_uiLast&&(now-g_uiLast)>g_config.uiTimeWindow) g_uiCount=0;
+                g_uiCount++; g_uiLast=now;
+                if(g_uiCount>=g_config.uiThreshold){ g_uiCount=0; ShowConfigUI(); }
+            } else if(id>=HOTKEY_BASE_MIN&&id<HOTKEY_BASE_MIN+MAX_GROUPS){
+                ActOnGroupByIndex(id-HOTKEY_BASE_MIN,false);
+            } else if(id>=HOTKEY_BASE_KILL&&id<HOTKEY_BASE_KILL+MAX_GROUPS){
+                ActOnGroupByIndex(id-HOTKEY_BASE_KILL,true);
+            } else if(id==ID_HOTKEY_ACTOGGLE){
+                ToggleAutoClick();
+            }
+        }
+        TranslateMessage(&m); DispatchMessage(&m);
+    }
+    UnregisterAllHotkeys(); 
+    if(g_ac.hook){ UnhookWindowsHookEx(g_ac.hook); g_ac.hook=nullptr; }
+    g_ac.stop=true; g_ac.active=false; if(g_ac.thread){ WaitForSingleObject(g_ac.thread,500); CloseHandle(g_ac.thread); }
+    ReleaseMutex(hM); CloseHandle(hM);
+    return 0;
+}
